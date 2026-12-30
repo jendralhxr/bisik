@@ -1,7 +1,10 @@
+#!/usr/bin/python
 import os
+import sys
 import numpy as np
 import pandas as pd
 import librosa
+import matplotlib.pyplot as plt
 
 def get_bands(sr):
     nyquist = sr / 2.0
@@ -21,6 +24,16 @@ UNITS = {
     "HPR": "Ratio",
     "PSNR": "dB",
     "PeakWander": "Hz"
+}
+
+BAND_COLORS = {
+    "Infrasound_0_20Hz": "#4E79A7",
+    "SubBass_20_50Hz": "#F28E2B",
+    "PowerLine_50_120Hz": "#E15759",
+    "CoreVocal_120_1000Hz": "#76B7B2",
+    "Telephony_1000_3500Hz": "#59A14F",
+    "Audiophile_3500_20000Hz": "#EDC948",
+    "Ultrasonic_20000HzPlus": "#B07AA1"
 }
 
 def compute_temporal_dynamic_range(stft_mag):
@@ -71,7 +84,7 @@ def compute_peak_freq_wander(stft_mag, band_freqs):
     peak_freqs = band_freqs[peak_bins]
     return float(np.std(peak_freqs))
 
-def process_audio_file(filepath):
+def process_audio_file(filepath, plot=False, win_sec=0.5, hop_sec=0.1, save_dir="."):
     signal, sr = librosa.load(filepath, sr=None)
     n_fft = 2048
     hop_length = 512
@@ -91,6 +104,11 @@ def process_audio_file(filepath):
         
     row = {"Filename": fname, "Group": label, "SampleRate": sr}
     
+    # Precompute full-file features (preserving original summary output)
+    band_signals = {}
+    band_stft_mags = {}
+    band_freq_arrays = {}
+
     for band_name, band_range in bands.items():
         if band_range is None:
             continue
@@ -108,13 +126,147 @@ def process_audio_file(filepath):
             
         band_stft_mag = stft_mag[band_mask, :]
         band_freqs = freqs[band_mask]
-        band_signal = librosa.istft(stft * band_mask[:, None], hop_length=hop_length)
+        band_signal = librosa.istft(stft * band_mask[:, None], hop_length=hop_length, length=len(signal))
         
+        band_stft_mags[band_name] = band_stft_mag
+        band_freq_arrays[band_name] = band_freqs
+        band_signals[band_name] = band_signal
+
         row[f"{band_name}_TDR"] = compute_temporal_dynamic_range(band_stft_mag)
         row[f"{band_name}_CrestFactor"] = compute_crest_factor(band_signal)
         row[f"{band_name}_HPR"] = compute_harmonic_power_ratio(band_stft_mag, band_freqs)
         row[f"{band_name}_PSNR"] = compute_psnr(band_stft_mag)
         row[f"{band_name}_PeakWander"] = compute_peak_freq_wander(band_stft_mag, band_freqs)
+
+    # Generate 3 separate PNGs: waveform, spectrogram, and the 5 features
+    if plot:
+        duration = len(signal) / sr
+        audio_t = np.linspace(0, duration, len(signal))
+        stem = os.path.splitext(fname)[0]
+
+        # ------------------------------------------------------------------
+        # 1. Waveform PNG
+        # ------------------------------------------------------------------
+        fig_w, ax_w = plt.subplots(figsize=(14, 3.5))
+        ax_w.plot(audio_t, signal, color="#2C3E50", linewidth=0.6, alpha=0.85)
+        ax_w.set_title(f"Waveform: {fname} (SR={sr} Hz, {duration:.2f}s)",
+                       fontsize=12, fontweight="bold")
+        ax_w.set_xlabel("Time (seconds)", fontsize=10)
+        ax_w.set_ylabel("Amplitude", fontsize=10)
+        ax_w.set_xlim(0, duration)
+        ax_w.grid(True, linestyle="--", alpha=0.4)
+        plt.tight_layout()
+        wave_path = os.path.join(save_dir, f"bandwalk_{stem}_waveform.png")
+        plt.savefig(wave_path, dpi=200, bbox_inches="tight")
+        plt.close(fig_w)
+        print(f"Saved waveform to:    {wave_path}")
+
+        # ------------------------------------------------------------------
+        # 2. Spectrogram PNG
+        # ------------------------------------------------------------------
+        fig_s, ax_s = plt.subplots(figsize=(14, 4.5))
+        S_db = librosa.amplitude_to_db(stft_mag, ref=np.max)
+        img = librosa.display.specshow(
+            S_db, sr=sr, hop_length=hop_length, x_axis="time", y_axis="log",
+            ax=ax_s, cmap="magma"
+        )
+        ax_s.set_title(f"Spectrogram (dB): {fname}", fontsize=12, fontweight="bold")
+        ax_s.set_xlabel("Time (seconds)", fontsize=10)
+        ax_s.set_ylabel("Freq (Hz)", fontsize=10)
+        cbar = fig_s.colorbar(img, ax=ax_s, format="%+2.0f dB", pad=0.015)
+        cbar.ax.tick_params(labelsize=9)
+        plt.tight_layout()
+        spec_path = os.path.join(save_dir, f"bandwalk_{stem}_spectrogram.png")
+        plt.savefig(spec_path, dpi=200, bbox_inches="tight")
+        plt.close(fig_s)
+        print(f"Saved spectrogram to: {spec_path}")
+
+        # ------------------------------------------------------------------
+        # 3. Five Features PNG (exact t=0 to duration, no x-whitespace)
+        # ------------------------------------------------------------------
+        frame_times = librosa.frames_to_time(np.arange(stft_mag.shape[1]), sr=sr, hop_length=hop_length)
+        win_frames = max(2, int(round(win_sec * sr / hop_length)))
+        hop_frames = max(1, int(round(hop_sec * sr / hop_length)))
+        num_stft_frames = stft_mag.shape[1]
+        half_win = win_frames // 2
+
+        t_series = []
+        feature_names = ["TDR", "CrestFactor", "HPR", "PSNR", "PeakWander"]
+        series = {f: {b: [] for b in band_stft_mags.keys()} for f in feature_names}
+
+        # Step center frame across the entire file from 0 to the final frame
+        center_frames = list(range(0, num_stft_frames, hop_frames))
+        if center_frames[-1] != num_stft_frames - 1:
+            center_frames.append(num_stft_frames - 1)
+
+        for c_f in center_frames:
+            # Clamp window edges to [0, num_stft_frames] so t=0 and t=end are covered
+            s_f = max(0, c_f - half_win)
+            e_f = min(num_stft_frames, c_f + half_win)
+
+            t_series.append(frame_times[c_f])
+
+            s_samp = s_f * hop_length
+            e_samp = min(len(signal), e_f * hop_length)
+
+            for band_name in band_stft_mags.keys():
+                sub_mag = band_stft_mags[band_name][:, s_f:e_f]
+                sub_sig = band_signals[band_name][s_samp:e_samp]
+                b_freqs = band_freq_arrays[band_name]
+
+                series["TDR"][band_name].append(compute_temporal_dynamic_range(sub_mag))
+                series["CrestFactor"][band_name].append(compute_crest_factor(sub_sig) if len(sub_sig) > 0 else 0.0)
+                series["HPR"][band_name].append(compute_harmonic_power_ratio(sub_mag, b_freqs))
+                series["PSNR"][band_name].append(compute_psnr(sub_mag))
+                series["PeakWander"][band_name].append(compute_peak_freq_wander(sub_mag, b_freqs))
+
+        t_series = np.array(t_series)
+        # Snap exact endpoints to 0.0 and duration
+        t_series[0] = 0.0
+        t_series[-1] = duration
+
+        fig_f, axes = plt.subplots(5, 1, figsize=(14, 12), sharex=True, layout="constrained")
+        fig_f.suptitle(
+            f"Bandwalk Features: {fname} (win={int(win_sec*1000)}ms, hop={int(hop_sec*1000)}ms)",
+            fontsize=13, fontweight="bold"
+        )
+
+        for idx, feat in enumerate(feature_names):
+            ax = axes[idx]
+            for band_name in band_stft_mags.keys():
+                color = BAND_COLORS.get(band_name, None)
+                ax.plot(t_series, series[feat][band_name], label=band_name,
+                        color=color, linewidth=1.4, alpha=0.9)
+            ax.set_ylabel(UNITS.get(feat, ""))
+            ax.set_title(f"{feat} ({UNITS.get(feat, '')})", fontsize=11, fontweight="bold", loc="left")
+            ax.set_xlim(0.0, duration)
+            ax.margins(x=0)
+            ax.grid(True, linestyle="--", alpha=0.4)
+
+            # Place an enlarged legend inside the HPR subplot
+            if feat == "HPR":
+                leg = ax.legend(
+                    loc="upper left",
+                    ncol=2,
+                    fontsize=12,
+                    frameon=True,
+                    facecolor="white",
+                    framealpha=0.9,
+                    edgecolor="#CCCCCC",
+                    borderpad=0.6,
+                    handlelength=2.5
+                )
+                for line in leg.get_lines():
+                    line.set_linewidth(3.0)  # Thicker color swatches for readability
+
+        axes[-1].set_xlabel("Time (seconds)", fontsize=11)
+
+        # (Removed fig_f.legend(...) from here)
+
+        feat_path = os.path.join(save_dir, f"bandwalk_{stem}_features.png")
+        plt.savefig(feat_path, dpi=200, bbox_inches="tight", pad_inches=0.05)
+        plt.close(fig_f)
+        print(f"Saved features to:    {feat_path}")
         
     return row
 
@@ -131,7 +283,7 @@ def generate_comparison_summary(file_list):
     results = []
     for filepath in file_list:
         if os.path.exists(filepath):
-            results.append(process_audio_file(filepath))
+            results.append(process_audio_file(filepath, plot=False))
             
     df = pd.DataFrame(results)
     
@@ -154,7 +306,6 @@ def generate_comparison_summary(file_list):
         spoof_mean = np.mean(spoof_vals)
         spoof_std = np.std(spoof_vals, ddof=1)
         
-        # Absolute difference and non-negative Cohen's d
         abs_diff = abs(live_mean - spoof_mean)
         abs_d_val = compute_absolute_cohens_d(live_vals, spoof_vals)
         
@@ -184,50 +335,20 @@ audio_files = [
 ]
 
 if __name__ == "__main__":
-    raw_df, summary_df = generate_comparison_summary(audio_files)
-    
-    # Sort strictly by separation power (Cohen's d)
-    ranked_summary = summary_df.sort_values(by="Cohen's d (|d|)", ascending=False)
-    
-    print("\n=========================================================================================================")
-    print("              FEATURE COMPARISON SUMMARY WITH ABSOLUTE DIFFERENCE & NON-NEGATIVE COHEN'S d")
-    print("=========================================================================================================\n")
-    print(ranked_summary.to_string(index=False))
-    
-    
-#  Feature Metric  Unit  Live Avg  Live StdDev  ReplaySpoof Avg  ReplaySpoof StdDev  Abs Diff (|Δμ|)  Cohen's d (|d|) Separation Strength
-#          SubBass_20_50Hz_PeakWander    Hz     8.979        2.619            4.735               1.494            4.244            1.856              Strong
-#        Audiophile_3500_20000Hz_PSNR    dB    33.683        6.169           22.753               8.838           10.930            1.513              Strong
-#          Telephony_1000_3500Hz_PSNR    dB    37.695        8.713           24.493               8.934           13.202            1.502              Strong
-#         Audiophile_3500_20000Hz_TDR    dB    41.390        9.565           27.297               9.224           14.093            1.492              Strong
-#           Telephony_1000_3500Hz_TDR    dB    52.917       21.133           29.049               8.717           23.867            1.343              Strong
-#           CoreVocal_120_1000Hz_PSNR    dB    32.921       10.804           19.940               8.191           12.981            1.303              Strong
-#       Infrasound_0_20Hz_CrestFactor Ratio     7.851        4.284           13.764               5.994            5.912            1.193              Strong
-#       PowerLine_50_120Hz_PeakWander    Hz    16.149        3.857           12.027               2.990            4.122            1.153              Strong
-#            CoreVocal_120_1000Hz_TDR    dB    50.749       30.211           24.750               9.037           25.999            1.045              Strong
-#      PowerLine_50_120Hz_CrestFactor Ratio     8.286        4.607            4.489               0.977            3.797            1.012              Strong
-#  Ultrasonic_20000HzPlus_CrestFactor Ratio     9.039        5.590           46.709              68.711           37.669            0.917              Strong
-#     CoreVocal_120_1000Hz_PeakWander    Hz   196.223       56.279          148.368              45.621           47.856            0.907              Strong
-#              PowerLine_50_120Hz_TDR    dB    47.553       28.883           27.278               8.068           20.275            0.855              Strong
-#                 SubBass_20_50Hz_TDR    dB    49.802       23.412           33.786               5.188           16.016            0.839              Strong
-#         Ultrasonic_20000HzPlus_PSNR    dB     7.001        3.444           11.741               8.662            4.740            0.811              Strong
-#             PowerLine_50_120Hz_PSNR    dB    27.385       11.775           19.033               8.069            8.352            0.787            Moderate
-#          Ultrasonic_20000HzPlus_TDR    dB     8.873        3.830           12.814               8.530            3.940            0.664            Moderate
-#  Audiophile_3500_20000Hz_PeakWander    Hz  2055.413     1932.373         3527.387            3168.234         1471.974            0.603            Moderate
-#                SubBass_20_50Hz_PSNR    dB    27.867       11.041           22.284               4.808            5.584            0.598            Moderate
-#    Telephony_1000_3500Hz_PeakWander    Hz   451.020      126.585          527.856             161.272           76.837            0.550            Moderate
-#            CoreVocal_120_1000Hz_HPR Ratio    21.862       49.518            1.229               1.251           20.633            0.518            Moderate
-# Audiophile_3500_20000Hz_CrestFactor Ratio    18.570       16.794           26.740              37.742            8.170            0.312                Weak
-#               Infrasound_0_20Hz_TDR    dB    81.984       19.314           77.574               8.785            4.409            0.269                Weak
-#   Telephony_1000_3500Hz_CrestFactor Ratio     9.728        7.384           11.167               7.149            1.439            0.197                Weak
-#    CoreVocal_120_1000Hz_CrestFactor Ratio     5.729        1.604            5.474               0.833            0.255            0.184                Weak
-#              Infrasound_0_20Hz_PSNR    dB    41.747       11.325           43.314               6.393            1.567            0.159                Weak
-#         SubBass_20_50Hz_CrestFactor Ratio     8.625        4.441            8.829               4.338            0.203            0.046                Weak
-#   Ultrasonic_20000HzPlus_PeakWander    Hz   960.695      468.215          969.772             323.774            9.077            0.021                Weak
-#               Infrasound_0_20Hz_HPR Ratio     0.000        0.000            0.000               0.000            0.000            0.000                Weak
-#        Infrasound_0_20Hz_PeakWander    Hz     0.000        0.000            0.000               0.000            0.000            0.000                Weak
-#                 SubBass_20_50Hz_HPR Ratio     0.000        0.000            0.000               0.000            0.000            0.000                Weak
-#              PowerLine_50_120Hz_HPR Ratio     0.000        0.000            0.000               0.000            0.000            0.000                Weak
-#           Telephony_1000_3500Hz_HPR Ratio     0.000        0.000            0.000               0.000            0.000            0.000                Weak
-#         Audiophile_3500_20000Hz_HPR Ratio     0.000        0.000            0.000               0.000            0.000            0.000                Weak
-#          Ultrasonic_20000HzPlus_HPR Ratio     0.000        0.000            0.000               0.000            0.000            0.000                Weak
+    if len(sys.argv) > 1:
+        input_path = sys.argv[1]
+        if not os.path.exists(input_path):
+            print(f"Error: File not found: {input_path}")
+            sys.exit(1)
+        row = process_audio_file(input_path, plot=True)
+        print("\nFull-file feature summary:")
+        for k, v in row.items():
+            print(f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}")
+    else:
+        raw_df, summary_df = generate_comparison_summary(audio_files)
+        ranked_summary = summary_df.sort_values(by="Cohen's d (|d|)", ascending=False)
+        
+        print("\n=========================================================================================================")
+        print("              FEATURE COMPARISON SUMMARY WITH ABSOLUTE DIFFERENCE & NON-NEGATIVE COHEN'S d")
+        print("=========================================================================================================\n")
+        print(ranked_summary.to_string(index=False))
